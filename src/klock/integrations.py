@@ -1,0 +1,141 @@
+"""Optional FastAPI dependencies and framework-agnostic ASGI authentication."""
+
+from __future__ import annotations
+
+from collections.abc import Callable
+from typing import Any
+
+import httpx
+
+from .jwks import AsyncJWKSProvider, JWKSProvider, TokenValidationError
+
+
+def require_auth(
+    provider: AsyncJWKSProvider | JWKSProvider, *, issuer: str, audience: str = "klock"
+) -> Any:
+    """Return a FastAPI dependency that validates a Bearer session token.
+
+    FastAPI is imported only when this factory is called. Prefer an
+    ``AsyncJWKSProvider`` in async apps so JWKS refresh does not block the loop.
+    """
+    from fastapi import Depends, HTTPException
+    from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
+
+    bearer = HTTPBearer(auto_error=False)
+
+    async def dependency(
+        credentials: HTTPAuthorizationCredentials | None = Depends(bearer),
+    ) -> dict[str, Any]:
+        if (
+            credentials is None
+            or credentials.scheme.lower() != "bearer"
+            or not credentials.credentials.strip()
+        ):
+            raise HTTPException(
+                status_code=401,
+                detail="Bearer token required",
+                headers={"WWW-Authenticate": "Bearer"},
+            )
+        token = credentials.credentials.strip()
+        try:
+            if isinstance(provider, AsyncJWKSProvider):
+                return await provider.decode(token, issuer=issuer, audience=audience)
+            return provider.decode(token, issuer=issuer, audience=audience)
+        except (TokenValidationError, httpx.HTTPError) as exc:
+            raise HTTPException(
+                status_code=401,
+                detail="Invalid bearer token",
+                headers={"WWW-Authenticate": "Bearer"},
+            ) from exc
+
+    return dependency
+
+
+def require_role(role: str, *, auth_dependency: Callable[..., Any]) -> Any:
+    """Create a FastAPI dependency enforcing exact membership in ``roles``."""
+    from fastapi import Depends, HTTPException
+
+    async def dependency(claims: dict[str, Any] = Depends(auth_dependency)) -> dict[str, Any]:
+        if role not in claims.get("roles", []):
+            raise HTTPException(status_code=403, detail="Insufficient role")
+        return claims
+
+    return dependency
+
+
+def require_permission(permission: str, *, auth_dependency: Callable[..., Any]) -> Any:
+    """Create a FastAPI dependency enforcing an exact permission string."""
+    from fastapi import Depends, HTTPException
+
+    async def dependency(claims: dict[str, Any] = Depends(auth_dependency)) -> dict[str, Any]:
+        if permission not in claims.get("permissions", []):
+            raise HTTPException(status_code=403, detail="Insufficient permission")
+        return claims
+
+    return dependency
+
+
+class KlockASGIMiddleware:
+    """ASGI middleware that authenticates bearer tokens and injects claim state.
+
+    ``require_auth=False`` permits anonymous requests but still validates any
+    supplied bearer token. Protected routes can reject absent ``klock_claims``.
+    """
+
+    def __init__(
+        self,
+        app: Any,
+        provider: AsyncJWKSProvider | JWKSProvider,
+        *,
+        issuer: str,
+        audience: str = "klock",
+        require_auth: bool = False,
+    ) -> None:
+        self.app, self.provider = app, provider
+        self.issuer, self.audience, self.required = issuer, audience, require_auth
+
+    async def __call__(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
+        if scope.get("type") != "http":
+            await self.app(scope, receive, send)
+            return
+        headers = dict(scope.get("headers", []))
+        raw = headers.get(b"authorization", b"").decode("latin-1")
+        claims: dict[str, Any] | None = None
+        if raw:
+            if not raw.startswith("Bearer ") or not raw[7:].strip():
+                await self._reject(send, 401, "invalid_token")
+                return
+            try:
+                token = raw[7:].strip()
+                if isinstance(self.provider, AsyncJWKSProvider):
+                    claims = await self.provider.decode(
+                        token, issuer=self.issuer, audience=self.audience
+                    )
+                else:
+                    claims = self.provider.decode(token, issuer=self.issuer, audience=self.audience)
+            except (TokenValidationError, httpx.HTTPError):
+                await self._reject(send, 401, "invalid_token")
+                return
+        elif self.required:
+            await self._reject(send, 401, "authentication_required")
+            return
+        scope["klock_claims"] = claims
+        scope.setdefault("state", {})["klock_claims"] = claims
+        await self.app(scope, receive, send)
+
+    @staticmethod
+    async def _reject(send: Any, status: int, code: str) -> None:
+        import json
+
+        body = json.dumps({"detail": code}).encode()
+        await send(
+            {
+                "type": "http.response.start",
+                "status": status,
+                "headers": [
+                    (b"content-type", b"application/json"),
+                    (b"content-length", str(len(body)).encode()),
+                ],
+            }
+        )
+        await send({"type": "http.response.body", "body": body})
