@@ -1,0 +1,40 @@
+name: Release
+on:
+  push:
+    tags: ['v*.*.*']
+permissions:
+  contents: write
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      id-token: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.x'
+      - run: python -m pip install build
+      - name: Validate release version
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          python -c 'import os, tomllib; from pathlib import Path; version = tomllib.loads(Path("pyproject.toml").read_text())["project"]["version"]; tag = os.environ["TAG"]; assert tag == f"v{version}", f"tag {tag} does not match project version {version}"'
+      - run: python -m build
+      - name: Generate release changelog
+        id: changelog
+        uses: orhun/git-cliff-action@v4
+        with:
+          config: cliff.toml
+          args: --latest --strip header
+        env:
+          GITHUB_REPO: ${{ github.repository }}
+      - uses: pypa/gh-action-pypi-publish@release/v1
+      - uses: softprops/action-gh-release@v2
+        with:
+          name: klock-id ${{ github.ref_name }}
+          body: ${{ steps.changelog.outputs.content }}
+          files: dist/*
