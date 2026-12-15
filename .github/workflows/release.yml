@@ -10,6 +10,8 @@ jobs:
     permissions:
       contents: write
       id-token: write
+      # git-cliff links (#N) commit references through the pulls API.
+      pull-requests: read
     steps:
       - uses: actions/checkout@v4
         with:
