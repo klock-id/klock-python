@@ -9,17 +9,19 @@ python -m pip install klock-id
 ```python
 from klock import KlockClient
 
-with KlockClient("https://identity.example", tenant="acme", access_token="...") as client:
+with KlockClient("https://identity.example/t/acme", access_token="...") as client:
     session = client.get_session()
     print(session.permissions)
 ```
 
-The client sends `X-Klock-Tenant` when configured, always sends `X-Klock-SDK: klock-python/0.1.0`, and sends `Authorization: Bearer …` when an access token is configured. Mutating requests get a fresh `Idempotency-Key` unless a caller supplies one to `request()`. Inject your own `httpx.Client` / `httpx.AsyncClient` to customize transport and lifecycle.
+The tenant is resolved from the issuer URL's `/t/<tenant>` path. The optional `tenant` argument is only needed for a custom-domain root without a `/t/<tenant>` path, or when you explicitly want to send `X-Klock-Tenant`; it is not required when the issuer path already identifies the tenant.
+
+The client always sends `X-Klock-SDK: klock-python/0.1.0`, and sends `Authorization: Bearer …` when an access token is configured. Mutating requests get a fresh `Idempotency-Key` unless a caller supplies one to `request()`. Inject your own `httpx.Client` / `httpx.AsyncClient` to customize transport and lifecycle.
 
 ```python
 from klock import AsyncKlockClient
 
-async with AsyncKlockClient("https://identity.example", tenant="acme") as client:
+async with AsyncKlockClient("https://identity.example/t/acme") as client:
     config = await client.system_config()
 ```
 
