@@ -124,3 +124,118 @@ class AuditPage(KlockModel):
     items: list[dict[str, Any]]
     next_cursor: str | None = Field(default=None, alias="nextCursor")
     trace_url: str | None = Field(default=None, alias="traceUrl")
+
+class SsoDiscovery(KlockModel):
+    matched: bool
+    provider: str | None = None
+    slug: str | None = None
+    name: str | None = None
+    protocol: str | None = None
+    start_url: str | None = Field(default=None, alias="startUrl")
+
+
+class SmsChallenge(KlockModel):
+    challenge_id: str = Field(alias="challengeId")
+
+
+class ScimTokenInput(KlockModel):
+    name: str
+    organization_id: str | None = Field(default=None, alias="organizationId")
+    role_id: str | None = Field(default=None, alias="roleId")
+    expires_at: str | None = Field(default=None, alias="expiresAt")
+
+
+class ScimToken(KlockModel):
+    id: str
+    name: str
+    prefix: str
+    organization_id: str | None = Field(default=None, alias="organizationId")
+    role_id: str | None = Field(default=None, alias="roleId")
+    created_at: str = Field(alias="createdAt")
+    last_used_at: str | None = Field(default=None, alias="lastUsedAt")
+    expires_at: str | None = Field(default=None, alias="expiresAt")
+    revoked_at: str | None = Field(default=None, alias="revokedAt")
+
+
+class ScimTokenSecret(KlockModel):
+    secret: str
+    token: ScimToken
+
+
+class ScimGroup(KlockModel):
+    id: str
+    external_id: str | None = Field(default=None, alias="externalId")
+    display_name: str = Field(alias="displayName")
+    organization_id: str | None = Field(default=None, alias="organizationId")
+    role_id: str | None = Field(default=None, alias="roleId")
+    member_count: int = Field(alias="memberCount")
+    created_at: str = Field(alias="createdAt")
+    updated_at: str | None = Field(default=None, alias="updatedAt")
+
+
+class ScimGroupMappingInput(KlockModel):
+    organization_id: str | None = Field(default=None, alias="organizationId")
+    role_id: str | None = Field(default=None, alias="roleId")
+
+
+class NotificationSettings(KlockModel):
+    from_address: str = Field(alias="fromAddress")
+    from_name: str = Field(alias="fromName")
+    smtp_host: str = Field(alias="smtpHost")
+    smtp_port: int = Field(alias="smtpPort")
+    smtp_username: str = Field(alias="smtpUsername")
+    smtp_password_configured: bool = Field(alias="smtpPasswordConfigured")
+    smtp_tls_mode: str = Field(alias="smtpTlsMode")
+    templates: dict[str, dict[str, str]]
+    sms_provider: str = Field(alias="smsProvider")
+    sms_from_number: str = Field(alias="smsFromNumber")
+    sms_twilio_account_sid: str = Field(alias="smsTwilioAccountSid")
+    sms_twilio_auth_token_configured: bool = Field(alias="smsTwilioAuthTokenConfigured")
+    sms_webhook_url: str = Field(alias="smsWebhookUrl")
+    sms_webhook_secret_configured: bool = Field(alias="smsWebhookSecretConfigured")
+
+
+class WebhookDelivery(KlockModel):
+    id: str
+    webhook_id: str = Field(alias="webhookId")
+    event_type: str = Field(alias="eventType")
+    status: Literal["pending", "delivered", "failed"]
+    http_status: int | None = Field(default=None, alias="httpStatus")
+    latency_ms: int | None = Field(default=None, alias="latencyMs")
+    error_summary: str | None = Field(default=None, alias="errorSummary")
+    attempt_count: int = Field(alias="attemptCount")
+    created_at: str = Field(alias="createdAt")
+    updated_at: str = Field(alias="updatedAt")
+
+
+class WebhookDeliveryPage(KlockModel):
+    items: list[WebhookDelivery]
+    next_cursor: str | None = Field(default=None, alias="nextCursor")
+
+
+class SecurityPolicy(KlockModel):
+    block_breached_passwords: bool = Field(alias="blockBreachedPasswords")
+    max_concurrent_sessions: int = Field(alias="maxConcurrentSessions")
+    self_signup: bool = Field(alias="selfSignup")
+    allowed_origins: list[str] = Field(alias="allowedOrigins")
+    bot_provider: str = Field(alias="botProvider")
+    site_key: str = Field(alias="siteKey")
+    mfa_policy: Literal["optional", "required_all", "required_non_sso"] = Field(
+        alias="mfaPolicy"
+    )
+    auto_link_verified_emails: bool | None = Field(default=None, alias="autoLinkVerifiedEmails")
+    sms_otp_enabled: bool | None = Field(default=None, alias="smsOtpEnabled")
+    failed_login_limit: int | None = Field(default=None, alias="failedLoginLimit")
+    failed_login_window_seconds: int | None = Field(
+        default=None, alias="failedLoginWindowSeconds"
+    )
+    lockout_seconds: int | None = Field(default=None, alias="lockoutSeconds")
+    credential_ip_rate_limit: int | None = Field(default=None, alias="credentialIpRateLimit")
+    credential_ip_rate_window_seconds: int | None = Field(
+        default=None, alias="credentialIpRateWindowSeconds"
+    )
+    pre_token_webhook_url: str | None = Field(default=None, alias="preTokenWebhookUrl")
+    pre_token_webhook_secret: str | None = Field(default=None, alias="preTokenWebhookSecret")
+    pre_token_webhook_fail_open: bool | None = Field(
+        default=None, alias="preTokenWebhookFailOpen"
+    )
