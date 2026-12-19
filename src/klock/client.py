@@ -15,13 +15,24 @@ from .models import (
     AdminUser,
     CurrentSession,
     MFARequired,
+    NotificationSettings,
     PasswordlessChallenge,
     PasswordlessStart,
     RoleInput,
+    ScimGroup,
+    ScimGroupMappingInput,
+    ScimToken,
+    ScimTokenInput,
+    ScimTokenSecret,
+    SecurityPolicy,
     SessionTokens,
+    SmsChallenge,
+    SsoDiscovery,
     SystemConfig,
     TenantInfo,
     UserPatch,
+    WebhookDelivery,
+    WebhookDeliveryPage,
 )
 
 T = TypeVar("T", bound=BaseModel)
@@ -253,6 +264,167 @@ class KlockClient:
     def create_role(self, role: RoleInput) -> None:
         self.request("POST", "/api/v1/admin/roles", json=role)
 
+    def discover_sso(self, email: str) -> SsoDiscovery:
+        return cast(
+            SsoDiscovery,
+            self.request(
+                "POST",
+                "/auth/discover",
+                json={"email": email},
+                response_model=SsoDiscovery,
+            ),
+        )
+
+    def start_sms_passwordless(self, phone: str) -> SmsChallenge:
+        return cast(
+            SmsChallenge,
+            self.request(
+                "POST",
+                "/auth/passwordless/sms/start",
+                json={"phone": phone},
+                response_model=SmsChallenge,
+            ),
+        )
+
+    def verify_sms_passwordless(
+        self, challenge_id: str, code: str
+    ) -> SessionTokens | MFARequired:
+        headers = {**self._headers, "Idempotency-Key": str(uuid4())}
+        response = self._client.post(
+            f"{self.base_url}/auth/passwordless/sms/verify",
+            json={"challengeId": challenge_id, "code": code},
+            headers=headers,
+        )
+        if response.is_error:
+            raise KlockAPIError(response)
+        return (MFARequired if response.status_code == 202 else SessionTokens).model_validate(
+            response.json()
+        )
+
+    def link_account(
+        self,
+        *,
+        link_token: str | None = None,
+        provider: str | None = None,
+        provider_sub: str | None = None,
+        email: str | None = None,
+        email_verified: bool | None = None,
+        name: str | None = None,
+        groups: list[str] | None = None,
+    ) -> None:
+        body: dict[str, Any] = {
+            "linkToken": link_token,
+            "provider": provider,
+            "providerSub": provider_sub,
+            "email": email,
+            "emailVerified": email_verified,
+            "name": name,
+            "groups": groups,
+        }
+        self.request(
+            "POST",
+            "/auth/account/link",
+            json={key: value for key, value in body.items() if value is not None},
+        )
+
+    def unlink_account(self, provider: str) -> None:
+        self.request("DELETE", f"/auth/account/link/{provider}")
+
+    def security_policy(self) -> SecurityPolicy:
+        return cast(
+            SecurityPolicy,
+            self.request(
+                "GET", "/api/v1/admin/security", response_model=SecurityPolicy
+            ),
+        )
+
+    def update_security_policy(
+        self, policy: BaseModel | Mapping[str, Any]
+    ) -> None:
+        self.request("PUT", "/api/v1/admin/security", json=policy)
+
+    def list_scim_tokens(self) -> list[ScimToken]:
+        payload = self.request("GET", "/api/v1/admin/scim/tokens")
+        if not isinstance(payload, list):
+            raise ValueError("SCIM tokens response must be an array")
+        return [ScimToken.model_validate(item) for item in payload]
+
+    def create_scim_token(self, token: ScimTokenInput) -> ScimTokenSecret:
+        return cast(
+            ScimTokenSecret,
+            self.request(
+                "POST",
+                "/api/v1/admin/scim/tokens",
+                json=token,
+                response_model=ScimTokenSecret,
+            ),
+        )
+
+    def revoke_scim_token(self, token_id: str) -> None:
+        self.request("DELETE", f"/api/v1/admin/scim/tokens/{token_id}")
+
+    def list_scim_groups(self) -> list[ScimGroup]:
+        payload = self.request("GET", "/api/v1/admin/scim/groups")
+        if not isinstance(payload, list):
+            raise ValueError("SCIM groups response must be an array")
+        return [ScimGroup.model_validate(item) for item in payload]
+
+    def update_scim_group_mapping(
+        self, group_id: str, mapping: ScimGroupMappingInput
+    ) -> None:
+        self.request("PUT", f"/api/v1/admin/scim/groups/{group_id}", json=mapping)
+
+    def notifications(self) -> NotificationSettings:
+        return cast(
+            NotificationSettings,
+            self.request(
+                "GET",
+                "/api/v1/admin/notifications",
+                response_model=NotificationSettings,
+            ),
+        )
+
+    def update_notifications(
+        self, settings: BaseModel | Mapping[str, Any]
+    ) -> None:
+        self.request("PUT", "/api/v1/admin/notifications", json=settings)
+
+    def send_test_email(self, to: str) -> None:
+        self.request("POST", "/api/v1/admin/notifications/test-email", json={"to": to})
+
+    def send_test_sms(self, to: str) -> None:
+        self.request("POST", "/api/v1/admin/notifications/test-sms", json={"to": to})
+
+    def list_webhook_deliveries(
+        self, webhook_id: str, *, cursor: str | None = None, limit: int | None = None
+    ) -> WebhookDeliveryPage:
+        params = {
+            key: value
+            for key, value in {"cursor": cursor, "limit": limit}.items()
+            if value is not None
+        }
+        return cast(
+            WebhookDeliveryPage,
+            self.request(
+                "GET",
+                f"/api/v1/admin/webhooks/{webhook_id}/deliveries",
+                params=params,
+                response_model=WebhookDeliveryPage,
+            ),
+        )
+
+    def replay_webhook_delivery(
+        self, webhook_id: str, delivery_id: str
+    ) -> WebhookDelivery:
+        return cast(
+            WebhookDelivery,
+            self.request(
+                "POST",
+                f"/api/v1/admin/webhooks/{webhook_id}/deliveries/{delivery_id}/replay",
+                response_model=WebhookDelivery,
+            ),
+        )
+
 
 class AsyncKlockClient:
     """Asynchronous API client. Use ``async with`` to close its connection pool."""
@@ -436,3 +608,164 @@ class AsyncKlockClient:
 
     async def create_role(self, role: RoleInput) -> None:
         await self.request("POST", "/api/v1/admin/roles", json=role)
+
+    async def discover_sso(self, email: str) -> SsoDiscovery:
+        return cast(
+            SsoDiscovery,
+            await self.request(
+                "POST",
+                "/auth/discover",
+                json={"email": email},
+                response_model=SsoDiscovery,
+            ),
+        )
+
+    async def start_sms_passwordless(self, phone: str) -> SmsChallenge:
+        return cast(
+            SmsChallenge,
+            await self.request(
+                "POST",
+                "/auth/passwordless/sms/start",
+                json={"phone": phone},
+                response_model=SmsChallenge,
+            ),
+        )
+
+    async def verify_sms_passwordless(
+        self, challenge_id: str, code: str
+    ) -> SessionTokens | MFARequired:
+        headers = {**self._headers, "Idempotency-Key": str(uuid4())}
+        response = await self._client.post(
+            f"{self.base_url}/auth/passwordless/sms/verify",
+            json={"challengeId": challenge_id, "code": code},
+            headers=headers,
+        )
+        if response.is_error:
+            raise KlockAPIError(response)
+        return (MFARequired if response.status_code == 202 else SessionTokens).model_validate(
+            response.json()
+        )
+
+    async def link_account(
+        self,
+        *,
+        link_token: str | None = None,
+        provider: str | None = None,
+        provider_sub: str | None = None,
+        email: str | None = None,
+        email_verified: bool | None = None,
+        name: str | None = None,
+        groups: list[str] | None = None,
+    ) -> None:
+        body: dict[str, Any] = {
+            "linkToken": link_token,
+            "provider": provider,
+            "providerSub": provider_sub,
+            "email": email,
+            "emailVerified": email_verified,
+            "name": name,
+            "groups": groups,
+        }
+        await self.request(
+            "POST",
+            "/auth/account/link",
+            json={key: value for key, value in body.items() if value is not None},
+        )
+
+    async def unlink_account(self, provider: str) -> None:
+        await self.request("DELETE", f"/auth/account/link/{provider}")
+
+    async def security_policy(self) -> SecurityPolicy:
+        return cast(
+            SecurityPolicy,
+            await self.request(
+                "GET", "/api/v1/admin/security", response_model=SecurityPolicy
+            ),
+        )
+
+    async def update_security_policy(
+        self, policy: BaseModel | Mapping[str, Any]
+    ) -> None:
+        await self.request("PUT", "/api/v1/admin/security", json=policy)
+
+    async def list_scim_tokens(self) -> list[ScimToken]:
+        payload = await self.request("GET", "/api/v1/admin/scim/tokens")
+        if not isinstance(payload, list):
+            raise ValueError("SCIM tokens response must be an array")
+        return [ScimToken.model_validate(item) for item in payload]
+
+    async def create_scim_token(self, token: ScimTokenInput) -> ScimTokenSecret:
+        return cast(
+            ScimTokenSecret,
+            await self.request(
+                "POST",
+                "/api/v1/admin/scim/tokens",
+                json=token,
+                response_model=ScimTokenSecret,
+            ),
+        )
+
+    async def revoke_scim_token(self, token_id: str) -> None:
+        await self.request("DELETE", f"/api/v1/admin/scim/tokens/{token_id}")
+
+    async def list_scim_groups(self) -> list[ScimGroup]:
+        payload = await self.request("GET", "/api/v1/admin/scim/groups")
+        if not isinstance(payload, list):
+            raise ValueError("SCIM groups response must be an array")
+        return [ScimGroup.model_validate(item) for item in payload]
+
+    async def update_scim_group_mapping(
+        self, group_id: str, mapping: ScimGroupMappingInput
+    ) -> None:
+        await self.request("PUT", f"/api/v1/admin/scim/groups/{group_id}", json=mapping)
+
+    async def notifications(self) -> NotificationSettings:
+        return cast(
+            NotificationSettings,
+            await self.request(
+                "GET",
+                "/api/v1/admin/notifications",
+                response_model=NotificationSettings,
+            ),
+        )
+
+    async def update_notifications(
+        self, settings: BaseModel | Mapping[str, Any]
+    ) -> None:
+        await self.request("PUT", "/api/v1/admin/notifications", json=settings)
+
+    async def send_test_email(self, to: str) -> None:
+        await self.request("POST", "/api/v1/admin/notifications/test-email", json={"to": to})
+
+    async def send_test_sms(self, to: str) -> None:
+        await self.request("POST", "/api/v1/admin/notifications/test-sms", json={"to": to})
+
+    async def list_webhook_deliveries(
+        self, webhook_id: str, *, cursor: str | None = None, limit: int | None = None
+    ) -> WebhookDeliveryPage:
+        params = {
+            key: value
+            for key, value in {"cursor": cursor, "limit": limit}.items()
+            if value is not None
+        }
+        return cast(
+            WebhookDeliveryPage,
+            await self.request(
+                "GET",
+                f"/api/v1/admin/webhooks/{webhook_id}/deliveries",
+                params=params,
+                response_model=WebhookDeliveryPage,
+            ),
+        )
+
+    async def replay_webhook_delivery(
+        self, webhook_id: str, delivery_id: str
+    ) -> WebhookDelivery:
+        return cast(
+            WebhookDelivery,
+            await self.request(
+                "POST",
+                f"/api/v1/admin/webhooks/{webhook_id}/deliveries/{delivery_id}/replay",
+                response_model=WebhookDelivery,
+            ),
+        )
