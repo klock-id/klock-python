@@ -8,6 +8,7 @@ import binascii
 import re
 import threading
 import time
+import warnings
 from dataclasses import dataclass
 from typing import Any
 from uuid import UUID
@@ -15,6 +16,7 @@ from uuid import UUID
 import httpx
 import jwt
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+from cryptography.hazmat.primitives.asymmetric.rsa import RSAPublicKey, RSAPublicNumbers
 
 from .models import JWKS
 
@@ -25,7 +27,7 @@ class TokenValidationError(ValueError):
 
 @dataclass(frozen=True)
 class _Key:
-    key: Ed25519PublicKey
+    key: Ed25519PublicKey | RSAPublicKey
     algorithm: str
 
 
@@ -51,17 +53,37 @@ def _parse_keys(data: Any) -> dict[str, _Key]:
             jwk.key_ops is not None and "verify" not in jwk.key_ops
         ):
             continue
-        if jwk.kty != "OKP" or jwk.crv != "Ed25519" or jwk.alg not in (None, "EdDSA"):
-            continue
-        try:
-            raw = _b64url(jwk.x or "")
-            if len(raw) != 32:
-                raise TokenValidationError("Ed25519 public key must be 32 bytes")
-            keys[jwk.kid] = _Key(Ed25519PublicKey.from_public_bytes(raw), "EdDSA")
-        except (ValueError, TypeError) as exc:
-            if isinstance(exc, TokenValidationError):
-                raise
-            raise TokenValidationError("invalid Ed25519 public key") from exc
+        if jwk.kty == "OKP" and jwk.crv == "Ed25519" and jwk.alg in (None, "EdDSA"):
+            try:
+                raw = _b64url(jwk.x or "")
+                if len(raw) != 32:
+                    raise TokenValidationError("Ed25519 public key must be 32 bytes")
+                keys[jwk.kid] = _Key(Ed25519PublicKey.from_public_bytes(raw), "EdDSA")
+            except (ValueError, TypeError) as exc:
+                if isinstance(exc, TokenValidationError):
+                    raise
+                raise TokenValidationError("invalid Ed25519 public key") from exc
+        elif jwk.kty == "RSA" and jwk.alg in (None, "RS256"):
+            try:
+                n_bytes = _b64url(jwk.n or "")
+                e_bytes = _b64url(jwk.e or "")
+                modulus = int.from_bytes(n_bytes, "big")
+                exponent = int.from_bytes(e_bytes, "big")
+                if (
+                    modulus.bit_length() < 2048
+                    or modulus % 2 == 0
+                    or exponent < 3
+                    or exponent % 2 == 0
+                ):
+                    raise TokenValidationError("invalid RSA public key parameters")
+                keys[jwk.kid] = _Key(
+                    RSAPublicNumbers(e=exponent, n=modulus).public_key(),
+                    "RS256",
+                )
+            except (ValueError, TypeError) as exc:
+                if isinstance(exc, TokenValidationError):
+                    raise
+                raise TokenValidationError("invalid RSA public key") from exc
     return keys
 
 
@@ -97,6 +119,7 @@ class JWKSProvider:
         self._expires = 0.0
         self._loading = False
         self._next_refresh = 0.0
+        self._warned_sdk = False
 
     def close(self) -> None:
         if self._owns_client:
@@ -147,6 +170,10 @@ class JWKSProvider:
             if etag:
                 headers["If-None-Match"] = etag
             response = self._client.get(self.url, headers=headers)
+            advisory = response.headers.get("X-Klock-SDK-Warning")
+            if advisory and not self._warned_sdk:
+                self._warned_sdk = True
+                warnings.warn(f"klock-python: {advisory}", UserWarning, stacklevel=2)
             now = time.monotonic()
             if response.status_code == 304:
                 with self._lock:
@@ -176,12 +203,14 @@ class JWKSProvider:
         try:
             header = jwt.get_unverified_header(token)
             if (
-                header.get("alg") != "EdDSA"
+                header.get("alg") not in ("EdDSA", "RS256")
                 or not isinstance(header.get("kid"), str)
                 or "crit" in header
             ):
                 raise TokenValidationError("unsupported JWT header")
             key = self.get_key(header["kid"])
+            if key.algorithm != header.get("alg"):
+                raise TokenValidationError("JWT alg does not match JWK key type")
             claims = jwt.decode(
                 token,
                 key.key,
@@ -276,6 +305,7 @@ class AsyncJWKSProvider:
         self._expires = 0.0
         self._loading: asyncio.Task[None] | None = None
         self._next_refresh = 0.0
+        self._warned_sdk = False
 
     async def close(self) -> None:
         if self._owns_client:
@@ -326,6 +356,10 @@ class AsyncJWKSProvider:
         if self._etag:
             headers["If-None-Match"] = self._etag
         response = await self._client.get(self.url, headers=headers)
+        advisory = response.headers.get("X-Klock-SDK-Warning")
+        if advisory and not self._warned_sdk:
+            self._warned_sdk = True
+            warnings.warn(f"klock-python: {advisory}", UserWarning, stacklevel=2)
         now = time.monotonic()
         if response.status_code == 304:
             if self._etag is None or not self._keys:
@@ -349,12 +383,14 @@ class AsyncJWKSProvider:
         try:
             header = jwt.get_unverified_header(token)
             if (
-                header.get("alg") != "EdDSA"
+                header.get("alg") not in ("EdDSA", "RS256")
                 or not isinstance(header.get("kid"), str)
                 or "crit" in header
             ):
                 raise TokenValidationError("unsupported JWT header")
             key = await self.get_key(header["kid"])
+            if key.algorithm != header.get("alg"):
+                raise TokenValidationError("JWT alg does not match JWK key type")
             claims = jwt.decode(
                 token,
                 key.key,
