@@ -162,7 +162,7 @@ class JWKSProvider:
             self._loading = True
             etag = self._etag
         try:
-            headers = {"Cache-Control": "no-cache", "X-Klock-SDK": "klock-python/0.1.0"}
+            headers = {"Cache-Control": "no-cache", "X-Klock-SDK": "klock-python/0.2.0"}
             if self.tenant:
                 headers["X-Klock-Tenant"] = self.tenant
             if self.access_token:
@@ -348,7 +348,7 @@ class AsyncJWKSProvider:
                     self._loading = None
 
     async def _fetch(self) -> None:
-        headers = {"Cache-Control": "no-cache", "X-Klock-SDK": "klock-python/0.1.0"}
+        headers = {"Cache-Control": "no-cache", "X-Klock-SDK": "klock-python/0.2.0"}
         if self.tenant:
             headers["X-Klock-Tenant"] = self.tenant
         if self.access_token:
