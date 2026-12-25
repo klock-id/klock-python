@@ -3,7 +3,15 @@
 from __future__ import annotations
 
 from .client import AsyncKlockClient, KlockAPIError, KlockClient
-from .integrations import KlockASGIMiddleware, require_auth, require_permission, require_role
+from .integrations import (
+    KlockASGIMiddleware,
+    require_any_permission,
+    require_auth,
+    require_org,
+    require_permission,
+    require_role,
+    require_step_up_auth,
+)
 from .jwks import AsyncJWKSProvider, JWKSProvider, TokenValidationError
 from .models import (
     JWK,
@@ -34,8 +42,15 @@ from .models import (
     WebhookDelivery,
     WebhookDeliveryPage,
 )
+from .webhooks import (
+    DEFAULT_WEBHOOK_TOLERANCE,
+    PreTokenPayload,
+    WebhookSignatureError,
+    parse_pre_token_webhook,
+    verify_webhook_signature,
+)
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"
 
 __all__ = [
     "AdminRole",
@@ -72,7 +87,15 @@ __all__ = [
     "UserPatch",
     "WebhookDelivery",
     "WebhookDeliveryPage",
+    "DEFAULT_WEBHOOK_TOLERANCE",
+    "PreTokenPayload",
+    "WebhookSignatureError",
+    "parse_pre_token_webhook",
+    "require_any_permission",
     "require_auth",
+    "require_org",
     "require_permission",
     "require_role",
+    "require_step_up_auth",
+    "verify_webhook_signature",
 ]

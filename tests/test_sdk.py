@@ -238,7 +238,7 @@ def test_sync_and_async_clients_propagate_tenant_sdk_auth_and_idempotency() -> N
             client.update_user("123", __import__("klock").UserPatch(banned=True))
         request = route.calls[0].request
         assert request.headers["X-Klock-Tenant"] == "acme"
-        assert request.headers["X-Klock-SDK"] == "klock-python/0.1.0"
+        assert request.headers["X-Klock-SDK"] == "klock-python/0.2.0"
         assert request.headers["Authorization"] == "Bearer secret"
         assert request.headers["Idempotency-Key"]
 
@@ -252,5 +252,5 @@ async def test_async_client_propagates_headers() -> None:
         )
         async with AsyncKlockClient("https://api.example", tenant="acme") as client:
             await client.refresh_session("refresh")
-        assert route.calls[0].request.headers["X-Klock-SDK"] == "klock-python/0.1.0"
+        assert route.calls[0].request.headers["X-Klock-SDK"] == "klock-python/0.2.0"
         assert route.calls[0].request.headers["Idempotency-Key"]

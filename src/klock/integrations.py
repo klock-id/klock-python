@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
+import time
+from collections.abc import Callable, Sequence
 from typing import Any
 
 import httpx
@@ -70,6 +71,52 @@ def require_permission(permission: str, *, auth_dependency: Callable[..., Any]) 
     async def dependency(claims: dict[str, Any] = Depends(auth_dependency)) -> dict[str, Any]:
         if permission not in claims.get("permissions", []):
             raise HTTPException(status_code=403, detail="Insufficient permission")
+        return claims
+
+    return dependency
+
+
+def require_any_permission(
+    permissions: Sequence[str], *, auth_dependency: Callable[..., Any]
+) -> Any:
+    """Create a FastAPI dependency requiring at least one matching permission."""
+    from fastapi import Depends, HTTPException
+
+    async def dependency(claims: dict[str, Any] = Depends(auth_dependency)) -> dict[str, Any]:
+        granted = set(claims.get("permissions", []))
+        if not any(perm in granted for perm in permissions if perm):
+            raise HTTPException(status_code=403, detail="Insufficient permission")
+        return claims
+
+    return dependency
+
+
+def require_step_up_auth(max_age: float, *, auth_dependency: Callable[..., Any]) -> Any:
+    """Create a FastAPI dependency requiring strong authentication within ``max_age`` seconds."""
+    from fastapi import Depends, HTTPException
+
+    async def dependency(claims: dict[str, Any] = Depends(auth_dependency)) -> dict[str, Any]:
+        auth_time = claims.get("auth_time")
+        if (
+            isinstance(auth_time, bool)
+            or not isinstance(auth_time, int | float)
+            or auth_time <= 0
+            or (time.time() - auth_time) >= max_age
+        ):
+            raise HTTPException(status_code=403, detail="step_up_required")
+        return claims
+
+    return dependency
+
+
+def require_org(org_id: str | None = None, *, auth_dependency: Callable[..., Any]) -> Any:
+    """Create a FastAPI dependency requiring an active organization claim."""
+    from fastapi import Depends, HTTPException
+
+    async def dependency(claims: dict[str, Any] = Depends(auth_dependency)) -> dict[str, Any]:
+        active = claims.get("org_id")
+        if not active or (org_id is not None and active != org_id):
+            raise HTTPException(status_code=403, detail="Organization context required")
         return claims
 
     return dependency
