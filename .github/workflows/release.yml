@@ -35,7 +35,7 @@ jobs:
         env:
           GITHUB_REPO: ${{ github.repository }}
       - uses: pypa/gh-action-pypi-publish@release/v1
-      - uses: softprops/action-gh-release@v2
+      - uses: softprops/action-gh-release@v3
         with:
           name: klock-id ${{ github.ref_name }}
           body: ${{ steps.changelog.outputs.content }}
