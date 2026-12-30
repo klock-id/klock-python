@@ -5,15 +5,22 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
+import math
 import time
 from datetime import datetime
+
+from pydantic import ValidationError
 
 from .models import KlockModel
 
 DEFAULT_WEBHOOK_TOLERANCE = 300.0
 
 
-class WebhookSignatureError(ValueError):
+class KlockWebhookError(ValueError):
+    """Raised when webhook verification or payload decoding fails."""
+
+
+class WebhookSignatureError(KlockWebhookError):
     """Raised when an X-Klock-Signature header is missing, malformed, stale, or invalid."""
 
 
@@ -33,6 +40,10 @@ def verify_webhook_signature(
     now: float | None = None,
 ) -> int:
     """Verify an X-Klock-Signature header (`t=<unix>,v1=<hex>`) and return its timestamp."""
+    if not secret:
+        raise WebhookSignatureError("missing webhook secret")
+    if isinstance(tolerance, bool) or not math.isfinite(tolerance) or tolerance <= 0:
+        raise WebhookSignatureError("webhook tolerance must be positive")
     if not signature_header:
         raise WebhookSignatureError("missing X-Klock-Signature header")
     ts_str = ""
@@ -52,10 +63,9 @@ def verify_webhook_signature(
     except ValueError as exc:
         raise WebhookSignatureError("invalid X-Klock-Signature timestamp") from exc
 
-    if tolerance > 0:
-        current = time.time() if now is None else now
-        if abs(current - timestamp) > tolerance:
-            raise WebhookSignatureError("expired X-Klock-Signature timestamp")
+    current = time.time() if now is None else now
+    if abs(current - timestamp) > tolerance:
+        raise WebhookSignatureError("expired X-Klock-Signature timestamp")
 
     raw_payload = payload.encode("utf-8") if isinstance(payload, str) else payload
     raw_secret = secret.encode("utf-8") if isinstance(secret, str) else secret
@@ -81,5 +91,12 @@ def parse_pre_token_webhook(
     verify_webhook_signature(
         payload, signature_header, secret, tolerance=tolerance, now=now
     )
-    raw = payload.decode("utf-8") if isinstance(payload, bytes) else payload
-    return PreTokenPayload.model_validate(json.loads(raw))
+    try:
+        raw = payload.decode("utf-8") if isinstance(payload, bytes) else payload
+        parsed = json.loads(raw)
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        raise KlockWebhookError("invalid webhook JSON payload") from None
+    try:
+        return PreTokenPayload.model_validate(parsed)
+    except ValidationError:
+        raise KlockWebhookError("invalid pre-token webhook payload") from None

@@ -44,6 +44,7 @@ from .models import (
 )
 from .webhooks import (
     DEFAULT_WEBHOOK_TOLERANCE,
+    KlockWebhookError,
     PreTokenPayload,
     WebhookSignatureError,
     parse_pre_token_webhook,
@@ -65,6 +66,7 @@ __all__ = [
     "KlockAPIError",
     "KlockASGIMiddleware",
     "KlockClient",
+    "KlockWebhookError",
     "MFAChallengeInput",
     "MFARequired",
     "NotificationSettings",

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import time
 from collections.abc import Callable, Sequence
 from typing import Any
@@ -91,17 +92,24 @@ def require_any_permission(
     return dependency
 
 
-def require_step_up_auth(max_age: float, *, auth_dependency: Callable[..., Any]) -> Any:
+def require_step_up_auth(
+    max_age: float, *, auth_dependency: Callable[..., Any], clock_skew: float = 5.0
+) -> Any:
     """Create a FastAPI dependency requiring strong authentication within ``max_age`` seconds."""
     from fastapi import Depends, HTTPException
 
     async def dependency(claims: dict[str, Any] = Depends(auth_dependency)) -> dict[str, Any]:
         auth_time = claims.get("auth_time")
+        now = time.time()
         if (
-            isinstance(auth_time, bool)
+            max_age <= 0
+            or clock_skew < 0
+            or isinstance(auth_time, bool)
             or not isinstance(auth_time, int | float)
+            or not math.isfinite(auth_time)
             or auth_time <= 0
-            or (time.time() - auth_time) >= max_age
+            or auth_time > now + clock_skew
+            or (now - auth_time) >= max_age
         ):
             raise HTTPException(status_code=403, detail="step_up_required")
         return claims
@@ -145,15 +153,22 @@ class KlockASGIMiddleware:
         if scope.get("type") != "http":
             await self.app(scope, receive, send)
             return
-        headers = dict(scope.get("headers", []))
-        raw = headers.get(b"authorization", b"").decode("latin-1")
+        auth_values = [
+            value.decode("latin-1")
+            for name, value in scope.get("headers", [])
+            if name.lower() == b"authorization"
+        ]
         claims: dict[str, Any] | None = None
-        if raw:
-            if not raw.startswith("Bearer ") or not raw[7:].strip():
+        if len(auth_values) > 1:
+            await self._reject(send, 401, "invalid_token")
+            return
+        if len(auth_values) == 1:
+            scheme, sep, rest = auth_values[0].partition(" ")
+            token = rest.strip()
+            if not sep or scheme.lower() != "bearer" or not token:
                 await self._reject(send, 401, "invalid_token")
                 return
             try:
-                token = raw[7:].strip()
                 if isinstance(self.provider, AsyncJWKSProvider):
                     claims = await self.provider.decode(
                         token, issuer=self.issuer, audience=self.audience
@@ -175,14 +190,17 @@ class KlockASGIMiddleware:
         import json
 
         body = json.dumps({"detail": code}).encode()
+        headers = [
+            (b"content-type", b"application/json"),
+            (b"content-length", str(len(body)).encode()),
+        ]
+        if status == 401:
+            headers.append((b"www-authenticate", b"Bearer"))
         await send(
             {
                 "type": "http.response.start",
                 "status": status,
-                "headers": [
-                    (b"content-type", b"application/json"),
-                    (b"content-length", str(len(body)).encode()),
-                ],
+                "headers": headers,
             }
         )
         await send({"type": "http.response.body", "body": body})

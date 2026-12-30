@@ -5,6 +5,7 @@ from __future__ import annotations
 import warnings
 from collections.abc import Mapping
 from typing import Any, TypeVar, cast
+from urllib.parse import quote
 from uuid import uuid4
 
 import httpx
@@ -68,24 +69,94 @@ def _json(value: BaseModel | Mapping[str, Any] | None) -> Any:
     return dict(value)
 
 
+def _quote_path(value: str) -> str:
+    return quote(str(value), safe="")
+
+
+def _has_header(headers: Mapping[str, str], name: str) -> bool:
+    target = name.casefold()
+    return any(key.casefold() == target for key in headers)
+
+
+def _set_header(headers: dict[str, str], name: str, value: str) -> None:
+    target = name.casefold()
+    for existing in tuple(headers):
+        if existing.casefold() == target:
+            del headers[existing]
+    headers[name] = value
+
+
+def _set_header_default(headers: dict[str, str], name: str, value: str) -> None:
+    if not _has_header(headers, name):
+        headers[name] = value
+
+
+def _remove_header(headers: dict[str, str], name: str) -> None:
+    target = name.casefold()
+    for existing in tuple(headers):
+        if existing.casefold() == target:
+            del headers[existing]
+
+
+def _merge_headers(
+    base: Mapping[str, str], overrides: Mapping[str, str] | None = None
+) -> dict[str, str]:
+    merged: dict[str, str] = {}
+    for key, value in base.items():
+        _set_header(merged, key, value)
+    if overrides:
+        for key, value in overrides.items():
+            _set_header(merged, key, value)
+    return merged
+
+
 def _headers(
     tenant: str | None, token: str | None, headers: Mapping[str, str] | None
 ) -> dict[str, str]:
-    result = dict(headers or {})
-
-    def set_header(name: str, value: str) -> None:
-        for existing in tuple(result):
-            if existing.casefold() == name.casefold():
-                del result[existing]
-        result[name] = value
-
-    set_header("X-Klock-SDK", SDK_HEADER)
-    set_header("Accept", "application/json")
+    result = _merge_headers(headers or {})
+    _set_header_default(result, "X-Klock-SDK", SDK_HEADER)
+    _set_header_default(result, "Accept", "application/json")
     if tenant:
-        set_header("X-Klock-Tenant", tenant)
+        _set_header_default(result, "X-Klock-Tenant", tenant)
     if token:
-        set_header("Authorization", f"Bearer {token}")
+        _set_header_default(result, "Authorization", f"Bearer {token}")
     return result
+
+
+def _prepare_request_headers(
+    base_headers: Mapping[str, str],
+    *,
+    tenant: str | None,
+    access_token: str | None,
+    method: str,
+    headers: Mapping[str, str] | None = None,
+    idempotency_key: str | None = None,
+    use_basic_auth: bool = False,
+    add_idempotency: bool = True,
+) -> dict[str, str]:
+    request_headers = _merge_headers(base_headers)
+    if use_basic_auth:
+        _remove_header(request_headers, "Authorization")
+    if headers:
+        request_headers = _merge_headers(request_headers, headers)
+    _set_header_default(request_headers, "X-Klock-SDK", SDK_HEADER)
+    _set_header_default(request_headers, "Accept", "application/json")
+    if tenant:
+        _set_header_default(request_headers, "X-Klock-Tenant", tenant)
+    if access_token and not use_basic_auth:
+        _set_header_default(request_headers, "Authorization", f"Bearer {access_token}")
+    if add_idempotency and method.upper() not in {"GET", "HEAD", "OPTIONS"}:
+        if idempotency_key is not None:
+            _set_header(request_headers, "Idempotency-Key", idempotency_key)
+        elif not (headers and _has_header(headers, "Idempotency-Key")):
+            _set_header(request_headers, "Idempotency-Key", str(uuid4()))
+    return request_headers
+
+
+def _extract_org_collection(payload: Any, field: str) -> list[Any]:
+    if not isinstance(payload, dict) or not isinstance(payload.get(field), list):
+        raise ValueError(f"organization response must contain a {field} array")
+    return cast(list[Any], payload[field])
 
 
 class KlockClient:
@@ -129,15 +200,14 @@ class KlockClient:
         headers: Mapping[str, str] | None = None,
         idempotency_key: str | None = None,
     ) -> T | dict[str, Any] | list[Any] | None:
-        request_headers = dict(self._headers)
-        request_headers.update(headers or {})
-        request_headers["X-Klock-SDK"] = SDK_HEADER
-        if self.tenant:
-            request_headers["X-Klock-Tenant"] = self.tenant
-        if self.access_token:
-            request_headers["Authorization"] = f"Bearer {self.access_token}"
-        if method.upper() not in {"GET", "HEAD", "OPTIONS"}:
-            request_headers["Idempotency-Key"] = idempotency_key or str(uuid4())
+        request_headers = _prepare_request_headers(
+            self._headers,
+            tenant=self.tenant,
+            access_token=self.access_token,
+            method=method,
+            headers=headers,
+            idempotency_key=idempotency_key,
+        )
         response = self._client.request(
             method,
             f"{self.base_url}/{path.lstrip('/')}",
@@ -163,7 +233,12 @@ class KlockClient:
         raise ValueError("Klock API response must be a JSON object or array")
 
     def signin(self, email: str, password: str) -> SessionTokens | MFARequired:
-        headers = {**self._headers, "Idempotency-Key": str(uuid4())}
+        headers = _prepare_request_headers(
+            self._headers,
+            tenant=self.tenant,
+            access_token=self.access_token,
+            method="POST",
+        )
         response = self._client.post(
             f"{self.base_url}/auth/signin",
             json={"email": email, "password": password},
@@ -187,7 +262,12 @@ class KlockClient:
         )
 
     def verify_passwordless(self, challenge_id: str, code: str) -> SessionTokens | MFARequired:
-        headers = {**self._headers, "Idempotency-Key": str(uuid4())}
+        headers = _prepare_request_headers(
+            self._headers,
+            tenant=self.tenant,
+            access_token=self.access_token,
+            method="POST",
+        )
         response = self._client.post(
             f"{self.base_url}/auth/passwordless/verify",
             json={"challengeId": challenge_id, "code": code},
@@ -259,7 +339,7 @@ class KlockClient:
         return [AdminUser.model_validate(item) for item in payload]
 
     def update_user(self, user_id: str, patch: UserPatch) -> None:
-        self.request("PATCH", f"/api/v1/admin/users/{user_id}", json=patch)
+        self.request("PATCH", f"/api/v1/admin/users/{_quote_path(user_id)}", json=patch)
 
     def admin_roles(self) -> list[AdminRole]:
         payload = self.request("GET", "/api/v1/admin/roles")
@@ -295,7 +375,12 @@ class KlockClient:
     def verify_sms_passwordless(
         self, challenge_id: str, code: str
     ) -> SessionTokens | MFARequired:
-        headers = {**self._headers, "Idempotency-Key": str(uuid4())}
+        headers = _prepare_request_headers(
+            self._headers,
+            tenant=self.tenant,
+            access_token=self.access_token,
+            method="POST",
+        )
         response = self._client.post(
             f"{self.base_url}/auth/passwordless/sms/verify",
             json={"challengeId": challenge_id, "code": code},
@@ -334,7 +419,7 @@ class KlockClient:
         )
 
     def unlink_account(self, provider: str) -> None:
-        self.request("DELETE", f"/auth/account/link/{provider}")
+        self.request("DELETE", f"/auth/account/link/{_quote_path(provider)}")
 
     def security_policy(self) -> SecurityPolicy:
         return cast(
@@ -367,7 +452,7 @@ class KlockClient:
         )
 
     def revoke_scim_token(self, token_id: str) -> None:
-        self.request("DELETE", f"/api/v1/admin/scim/tokens/{token_id}")
+        self.request("DELETE", f"/api/v1/admin/scim/tokens/{_quote_path(token_id)}")
 
     def list_scim_groups(self) -> list[ScimGroup]:
         payload = self.request("GET", "/api/v1/admin/scim/groups")
@@ -378,7 +463,7 @@ class KlockClient:
     def update_scim_group_mapping(
         self, group_id: str, mapping: ScimGroupMappingInput
     ) -> None:
-        self.request("PUT", f"/api/v1/admin/scim/groups/{group_id}", json=mapping)
+        self.request("PUT", f"/api/v1/admin/scim/groups/{_quote_path(group_id)}", json=mapping)
 
     def notifications(self) -> NotificationSettings:
         return cast(
@@ -413,7 +498,7 @@ class KlockClient:
             WebhookDeliveryPage,
             self.request(
                 "GET",
-                f"/api/v1/admin/webhooks/{webhook_id}/deliveries",
+                f"/api/v1/admin/webhooks/{_quote_path(webhook_id)}/deliveries",
                 params=params,
                 response_model=WebhookDeliveryPage,
             ),
@@ -426,7 +511,8 @@ class KlockClient:
             WebhookDelivery,
             self.request(
                 "POST",
-                f"/api/v1/admin/webhooks/{webhook_id}/deliveries/{delivery_id}/replay",
+                f"/api/v1/admin/webhooks/{_quote_path(webhook_id)}"
+                f"/deliveries/{_quote_path(delivery_id)}/replay",
                 response_model=WebhookDelivery,
             ),
         )
@@ -434,12 +520,14 @@ class KlockClient:
     def _form_request(
         self, path: str, data: Mapping[str, str], *, auth: tuple[str, str] | None = None
     ) -> dict[str, Any]:
-        request_headers = dict(self._headers)
-        request_headers["X-Klock-SDK"] = SDK_HEADER
-        if self.tenant:
-            request_headers["X-Klock-Tenant"] = self.tenant
-        if self.access_token and auth is None:
-            request_headers["Authorization"] = f"Bearer {self.access_token}"
+        request_headers = _prepare_request_headers(
+            self._headers,
+            tenant=self.tenant,
+            access_token=self.access_token,
+            method="POST",
+            use_basic_auth=auth is not None,
+            add_idempotency=False,
+        )
         response = self._client.post(
             f"{self.base_url}/{path.lstrip('/')}",
             data=dict(data),
@@ -463,37 +551,50 @@ class KlockClient:
     def create_organization(self, body: BaseModel | Mapping[str, Any]) -> Any:
         return self.request("POST", "/api/v1/admin/organizations", json=body)
 
-    def list_org_members(self, org_id: str) -> Any:
-        return self.request("GET", f"/api/v1/orgs/{org_id}/members")
+    def get_organization(self, org_id: str) -> Any:
+        return self.request("GET", f"/api/v1/orgs/{_quote_path(org_id)}")
+
+    def list_org_members(self, org_id: str) -> list[Any]:
+        return _extract_org_collection(self.get_organization(org_id), "members")
 
     def add_org_member(self, org_id: str, body: BaseModel | Mapping[str, Any]) -> Any:
-        return self.request("POST", f"/api/v1/orgs/{org_id}/members", json=body)
+        return self.request("POST", f"/api/v1/orgs/{_quote_path(org_id)}/members", json=body)
 
     def remove_org_member(self, org_id: str, user_id: str) -> None:
-        self.request("DELETE", f"/api/v1/orgs/{org_id}/members/{user_id}")
+        self.request(
+            "DELETE", f"/api/v1/orgs/{_quote_path(org_id)}/members/{_quote_path(user_id)}"
+        )
 
-    def list_org_invites(self, org_id: str) -> Any:
-        return self.request("GET", f"/api/v1/orgs/{org_id}/invites")
+    def list_org_invites(self, org_id: str) -> list[Any]:
+        return _extract_org_collection(self.get_organization(org_id), "invites")
 
     def create_org_invite(self, org_id: str, body: BaseModel | Mapping[str, Any]) -> Any:
-        return self.request("POST", f"/api/v1/orgs/{org_id}/invites", json=body)
+        return self.request("POST", f"/api/v1/orgs/{_quote_path(org_id)}/invites", json=body)
 
     def revoke_org_invite(self, org_id: str, invite_id: str) -> None:
-        self.request("DELETE", f"/api/v1/orgs/{org_id}/invites/{invite_id}")
+        self.request(
+            "DELETE", f"/api/v1/orgs/{_quote_path(org_id)}/invites/{_quote_path(invite_id)}"
+        )
 
-    def list_org_setup_links(self, org_id: str) -> Any:
-        return self.request("GET", f"/api/v1/orgs/{org_id}/setup-links")
+    def list_org_setup_links(self, org_id: str) -> list[Any]:
+        return _extract_org_collection(self.get_organization(org_id), "setupLinks")
 
     def create_org_setup_link(self, org_id: str, body: BaseModel | Mapping[str, Any]) -> Any:
-        return self.request("POST", f"/api/v1/orgs/{org_id}/setup-links", json=body)
+        return self.request(
+            "POST", f"/api/v1/orgs/{_quote_path(org_id)}/setup-links", json=body
+        )
 
     def revoke_org_setup_link(self, org_id: str, link_id: str) -> None:
-        self.request("DELETE", f"/api/v1/orgs/{org_id}/setup-links/{link_id}")
+        self.request(
+            "DELETE", f"/api/v1/orgs/{_quote_path(org_id)}/setup-links/{_quote_path(link_id)}"
+        )
 
     def list_org_audit_logs(
         self, org_id: str, *, params: Mapping[str, Any] | None = None
     ) -> Any:
-        return self.request("GET", f"/api/v1/orgs/{org_id}/audit-logs", params=params)
+        return self.request(
+            "GET", f"/api/v1/orgs/{_quote_path(org_id)}/audit-logs", params=params
+        )
 
     # --- Applications, SAML Apps & Client Scopes ---
 
@@ -504,16 +605,20 @@ class KlockClient:
         return self.request("POST", "/api/v1/admin/clients", json=body)
 
     def update_client(self, client_id: str, body: BaseModel | Mapping[str, Any]) -> Any:
-        return self.request("PUT", f"/api/v1/admin/clients/{client_id}", json=body)
+        return self.request(
+            "PUT", f"/api/v1/admin/clients/{_quote_path(client_id)}", json=body
+        )
 
     def delete_client(self, client_id: str) -> None:
-        self.request("DELETE", f"/api/v1/admin/clients/{client_id}")
+        self.request("DELETE", f"/api/v1/admin/clients/{_quote_path(client_id)}")
 
     def rotate_client_secret(self, client_id: str) -> Any:
-        return self.request("POST", f"/api/v1/admin/clients/{client_id}/rotate")
+        return self.request("POST", f"/api/v1/admin/clients/{_quote_path(client_id)}/rotate")
 
     def preview_token(self, client_id: str, body: BaseModel | Mapping[str, Any]) -> Any:
-        return self.request("POST", f"/api/v1/admin/clients/{client_id}/preview-token", json=body)
+        return self.request(
+            "POST", f"/api/v1/admin/clients/{_quote_path(client_id)}/preview-token", json=body
+        )
 
     def list_saml_apps(self) -> Any:
         return self.request("GET", "/api/v1/admin/saml-apps")
@@ -522,14 +627,18 @@ class KlockClient:
         return self.request("POST", "/api/v1/admin/saml-apps", json=body)
 
     def update_saml_app(self, app_id: str, body: BaseModel | Mapping[str, Any]) -> Any:
-        return self.request("PUT", f"/api/v1/admin/saml-apps/{app_id}", json=body)
+        return self.request(
+            "PUT", f"/api/v1/admin/saml-apps/{_quote_path(app_id)}", json=body
+        )
 
     def delete_saml_app(self, app_id: str) -> None:
-        self.request("DELETE", f"/api/v1/admin/saml-apps/{app_id}")
+        self.request("DELETE", f"/api/v1/admin/saml-apps/{_quote_path(app_id)}")
 
     def preview_assertion(self, app_id: str, body: BaseModel | Mapping[str, Any]) -> Any:
         return self.request(
-            "POST", f"/api/v1/admin/saml-apps/{app_id}/preview-assertion", json=body
+            "POST",
+            f"/api/v1/admin/saml-apps/{_quote_path(app_id)}/preview-assertion",
+            json=body,
         )
 
     def list_client_scopes(self) -> Any:
@@ -539,7 +648,7 @@ class KlockClient:
         return self.request("POST", "/api/v1/admin/client-scopes", json=body)
 
     def delete_client_scope(self, scope_id: str) -> None:
-        self.request("DELETE", f"/api/v1/admin/client-scopes/{scope_id}")
+        self.request("DELETE", f"/api/v1/admin/client-scopes/{_quote_path(scope_id)}")
 
     # --- API Keys & Webhooks ---
 
@@ -550,7 +659,7 @@ class KlockClient:
         return self.request("POST", "/api/v1/admin/api-keys", json=body)
 
     def revoke_api_key(self, key_id: str) -> None:
-        self.request("DELETE", f"/api/v1/admin/api-keys/{key_id}")
+        self.request("DELETE", f"/api/v1/admin/api-keys/{_quote_path(key_id)}")
 
     def list_webhooks(self) -> Any:
         return self.request("GET", "/api/v1/admin/webhooks")
@@ -559,16 +668,18 @@ class KlockClient:
         return self.request("POST", "/api/v1/admin/webhooks", json=body)
 
     def update_webhook(self, webhook_id: str, body: BaseModel | Mapping[str, Any]) -> Any:
-        return self.request("PUT", f"/api/v1/admin/webhooks/{webhook_id}", json=body)
+        return self.request(
+            "PUT", f"/api/v1/admin/webhooks/{_quote_path(webhook_id)}", json=body
+        )
 
     def delete_webhook(self, webhook_id: str) -> None:
-        self.request("DELETE", f"/api/v1/admin/webhooks/{webhook_id}")
+        self.request("DELETE", f"/api/v1/admin/webhooks/{_quote_path(webhook_id)}")
 
     def rotate_webhook_secret(self, webhook_id: str) -> Any:
-        return self.request("POST", f"/api/v1/admin/webhooks/{webhook_id}/rotate")
+        return self.request("POST", f"/api/v1/admin/webhooks/{_quote_path(webhook_id)}/rotate")
 
     def test_webhook(self, webhook_id: str) -> Any:
-        return self.request("POST", f"/api/v1/admin/webhooks/{webhook_id}/test")
+        return self.request("POST", f"/api/v1/admin/webhooks/{_quote_path(webhook_id)}/test")
 
     # --- Brokers, SSO & Monitoring ---
 
@@ -576,13 +687,15 @@ class KlockClient:
         return self.request("GET", "/api/v1/admin/brokers")
 
     def save_broker(self, broker_slug: str, body: BaseModel | Mapping[str, Any]) -> Any:
-        return self.request("PUT", f"/api/v1/admin/brokers/{broker_slug}", json=body)
+        return self.request(
+            "PUT", f"/api/v1/admin/brokers/{_quote_path(broker_slug)}", json=body
+        )
 
     def delete_broker(self, broker_slug: str) -> None:
-        self.request("DELETE", f"/api/v1/admin/brokers/{broker_slug}")
+        self.request("DELETE", f"/api/v1/admin/brokers/{_quote_path(broker_slug)}")
 
     def test_broker(self, broker_slug: str) -> Any:
-        return self.request("POST", f"/api/v1/admin/brokers/{broker_slug}/test")
+        return self.request("POST", f"/api/v1/admin/brokers/{_quote_path(broker_slug)}/test")
 
     def test_sso_routing(self, email: str) -> Any:
         return self.request("POST", "/api/v1/admin/sso/test-routing", json={"email": email})
@@ -599,10 +712,14 @@ class KlockClient:
         return self.request("GET", "/api/v1/admin/security-alerts", params=params)
 
     def acknowledge_security_alert(self, alert_id: str) -> Any:
-        return self.request("POST", f"/api/v1/admin/security-alerts/{alert_id}/acknowledge")
+        return self.request(
+            "POST", f"/api/v1/admin/security-alerts/{_quote_path(alert_id)}/acknowledge"
+        )
 
     def resolve_security_alert(self, alert_id: str) -> Any:
-        return self.request("POST", f"/api/v1/admin/security-alerts/{alert_id}/resolve")
+        return self.request(
+            "POST", f"/api/v1/admin/security-alerts/{_quote_path(alert_id)}/resolve"
+        )
 
     # --- Invites & User Lifecycle ---
 
@@ -613,25 +730,25 @@ class KlockClient:
         return self.request("POST", "/api/v1/admin/invites", json=body)
 
     def revoke_invite(self, invite_id: str) -> None:
-        self.request("DELETE", f"/api/v1/admin/invites/{invite_id}")
+        self.request("DELETE", f"/api/v1/admin/invites/{_quote_path(invite_id)}")
 
     def import_users(self, body: BaseModel | Mapping[str, Any]) -> Any:
         return self.request("POST", "/api/v1/admin/users/import", json=body)
 
     def get_user_details(self, user_id: str) -> Any:
-        return self.request("GET", f"/api/v1/admin/users/{user_id}/details")
+        return self.request("GET", f"/api/v1/admin/users/{_quote_path(user_id)}/details")
 
     def reset_user_mfa(self, user_id: str) -> None:
-        self.request("POST", f"/api/v1/admin/users/{user_id}/mfa/reset")
+        self.request("POST", f"/api/v1/admin/users/{_quote_path(user_id)}/mfa/reset")
 
     def unlock_user(self, user_id: str) -> None:
-        self.request("POST", f"/api/v1/admin/users/{user_id}/unlock")
+        self.request("POST", f"/api/v1/admin/users/{_quote_path(user_id)}/unlock")
 
     def list_user_sessions(self, user_id: str) -> Any:
-        return self.request("GET", f"/api/v1/admin/users/{user_id}/sessions")
+        return self.request("GET", f"/api/v1/admin/users/{_quote_path(user_id)}/sessions")
 
     def revoke_session(self, session_id: str) -> None:
-        self.request("DELETE", f"/api/v1/admin/sessions/{session_id}")
+        self.request("DELETE", f"/api/v1/admin/sessions/{_quote_path(session_id)}")
 
     # --- OAuth 2.1 Server Helpers ---
 
@@ -714,15 +831,14 @@ class AsyncKlockClient:
         headers: Mapping[str, str] | None = None,
         idempotency_key: str | None = None,
     ) -> T | dict[str, Any] | list[Any] | None:
-        request_headers = dict(self._headers)
-        request_headers.update(headers or {})
-        request_headers["X-Klock-SDK"] = SDK_HEADER
-        if self.tenant:
-            request_headers["X-Klock-Tenant"] = self.tenant
-        if self.access_token:
-            request_headers["Authorization"] = f"Bearer {self.access_token}"
-        if method.upper() not in {"GET", "HEAD", "OPTIONS"}:
-            request_headers["Idempotency-Key"] = idempotency_key or str(uuid4())
+        request_headers = _prepare_request_headers(
+            self._headers,
+            tenant=self.tenant,
+            access_token=self.access_token,
+            method=method,
+            headers=headers,
+            idempotency_key=idempotency_key,
+        )
         response = await self._client.request(
             method,
             f"{self.base_url}/{path.lstrip('/')}",
@@ -748,7 +864,12 @@ class AsyncKlockClient:
         raise ValueError("Klock API response must be a JSON object or array")
 
     async def signin(self, email: str, password: str) -> SessionTokens | MFARequired:
-        headers = {**self._headers, "Idempotency-Key": str(uuid4())}
+        headers = _prepare_request_headers(
+            self._headers,
+            tenant=self.tenant,
+            access_token=self.access_token,
+            method="POST",
+        )
         response = await self._client.post(
             f"{self.base_url}/auth/signin",
             json={"email": email, "password": password},
@@ -774,7 +895,12 @@ class AsyncKlockClient:
     async def verify_passwordless(
         self, challenge_id: str, code: str
     ) -> SessionTokens | MFARequired:
-        headers = {**self._headers, "Idempotency-Key": str(uuid4())}
+        headers = _prepare_request_headers(
+            self._headers,
+            tenant=self.tenant,
+            access_token=self.access_token,
+            method="POST",
+        )
         response = await self._client.post(
             f"{self.base_url}/auth/passwordless/verify",
             json={"challengeId": challenge_id, "code": code},
@@ -850,7 +976,7 @@ class AsyncKlockClient:
         return [AdminUser.model_validate(item) for item in payload]
 
     async def update_user(self, user_id: str, patch: UserPatch) -> None:
-        await self.request("PATCH", f"/api/v1/admin/users/{user_id}", json=patch)
+        await self.request("PATCH", f"/api/v1/admin/users/{_quote_path(user_id)}", json=patch)
 
     async def admin_roles(self) -> list[AdminRole]:
         payload = await self.request("GET", "/api/v1/admin/roles")
@@ -886,7 +1012,12 @@ class AsyncKlockClient:
     async def verify_sms_passwordless(
         self, challenge_id: str, code: str
     ) -> SessionTokens | MFARequired:
-        headers = {**self._headers, "Idempotency-Key": str(uuid4())}
+        headers = _prepare_request_headers(
+            self._headers,
+            tenant=self.tenant,
+            access_token=self.access_token,
+            method="POST",
+        )
         response = await self._client.post(
             f"{self.base_url}/auth/passwordless/sms/verify",
             json={"challengeId": challenge_id, "code": code},
@@ -925,7 +1056,7 @@ class AsyncKlockClient:
         )
 
     async def unlink_account(self, provider: str) -> None:
-        await self.request("DELETE", f"/auth/account/link/{provider}")
+        await self.request("DELETE", f"/auth/account/link/{_quote_path(provider)}")
 
     async def security_policy(self) -> SecurityPolicy:
         return cast(
@@ -958,7 +1089,7 @@ class AsyncKlockClient:
         )
 
     async def revoke_scim_token(self, token_id: str) -> None:
-        await self.request("DELETE", f"/api/v1/admin/scim/tokens/{token_id}")
+        await self.request("DELETE", f"/api/v1/admin/scim/tokens/{_quote_path(token_id)}")
 
     async def list_scim_groups(self) -> list[ScimGroup]:
         payload = await self.request("GET", "/api/v1/admin/scim/groups")
@@ -969,7 +1100,9 @@ class AsyncKlockClient:
     async def update_scim_group_mapping(
         self, group_id: str, mapping: ScimGroupMappingInput
     ) -> None:
-        await self.request("PUT", f"/api/v1/admin/scim/groups/{group_id}", json=mapping)
+        await self.request(
+            "PUT", f"/api/v1/admin/scim/groups/{_quote_path(group_id)}", json=mapping
+        )
 
     async def notifications(self) -> NotificationSettings:
         return cast(
@@ -1004,7 +1137,7 @@ class AsyncKlockClient:
             WebhookDeliveryPage,
             await self.request(
                 "GET",
-                f"/api/v1/admin/webhooks/{webhook_id}/deliveries",
+                f"/api/v1/admin/webhooks/{_quote_path(webhook_id)}/deliveries",
                 params=params,
                 response_model=WebhookDeliveryPage,
             ),
@@ -1017,7 +1150,8 @@ class AsyncKlockClient:
             WebhookDelivery,
             await self.request(
                 "POST",
-                f"/api/v1/admin/webhooks/{webhook_id}/deliveries/{delivery_id}/replay",
+                f"/api/v1/admin/webhooks/{_quote_path(webhook_id)}"
+                f"/deliveries/{_quote_path(delivery_id)}/replay",
                 response_model=WebhookDelivery,
             ),
         )
@@ -1025,12 +1159,14 @@ class AsyncKlockClient:
     async def _form_request(
         self, path: str, data: Mapping[str, str], *, auth: tuple[str, str] | None = None
     ) -> dict[str, Any]:
-        request_headers = dict(self._headers)
-        request_headers["X-Klock-SDK"] = SDK_HEADER
-        if self.tenant:
-            request_headers["X-Klock-Tenant"] = self.tenant
-        if self.access_token and auth is None:
-            request_headers["Authorization"] = f"Bearer {self.access_token}"
+        request_headers = _prepare_request_headers(
+            self._headers,
+            tenant=self.tenant,
+            access_token=self.access_token,
+            method="POST",
+            use_basic_auth=auth is not None,
+            add_idempotency=False,
+        )
         response = await self._client.post(
             f"{self.base_url}/{path.lstrip('/')}",
             data=dict(data),
@@ -1054,39 +1190,56 @@ class AsyncKlockClient:
     async def create_organization(self, body: BaseModel | Mapping[str, Any]) -> Any:
         return await self.request("POST", "/api/v1/admin/organizations", json=body)
 
-    async def list_org_members(self, org_id: str) -> Any:
-        return await self.request("GET", f"/api/v1/orgs/{org_id}/members")
+    async def get_organization(self, org_id: str) -> Any:
+        return await self.request("GET", f"/api/v1/orgs/{_quote_path(org_id)}")
+
+    async def list_org_members(self, org_id: str) -> list[Any]:
+        return _extract_org_collection(await self.get_organization(org_id), "members")
 
     async def add_org_member(self, org_id: str, body: BaseModel | Mapping[str, Any]) -> Any:
-        return await self.request("POST", f"/api/v1/orgs/{org_id}/members", json=body)
+        return await self.request(
+            "POST", f"/api/v1/orgs/{_quote_path(org_id)}/members", json=body
+        )
 
     async def remove_org_member(self, org_id: str, user_id: str) -> None:
-        await self.request("DELETE", f"/api/v1/orgs/{org_id}/members/{user_id}")
+        await self.request(
+            "DELETE", f"/api/v1/orgs/{_quote_path(org_id)}/members/{_quote_path(user_id)}"
+        )
 
-    async def list_org_invites(self, org_id: str) -> Any:
-        return await self.request("GET", f"/api/v1/orgs/{org_id}/invites")
+    async def list_org_invites(self, org_id: str) -> list[Any]:
+        return _extract_org_collection(await self.get_organization(org_id), "invites")
 
     async def create_org_invite(self, org_id: str, body: BaseModel | Mapping[str, Any]) -> Any:
-        return await self.request("POST", f"/api/v1/orgs/{org_id}/invites", json=body)
+        return await self.request(
+            "POST", f"/api/v1/orgs/{_quote_path(org_id)}/invites", json=body
+        )
 
     async def revoke_org_invite(self, org_id: str, invite_id: str) -> None:
-        await self.request("DELETE", f"/api/v1/orgs/{org_id}/invites/{invite_id}")
+        await self.request(
+            "DELETE", f"/api/v1/orgs/{_quote_path(org_id)}/invites/{_quote_path(invite_id)}"
+        )
 
-    async def list_org_setup_links(self, org_id: str) -> Any:
-        return await self.request("GET", f"/api/v1/orgs/{org_id}/setup-links")
+    async def list_org_setup_links(self, org_id: str) -> list[Any]:
+        return _extract_org_collection(await self.get_organization(org_id), "setupLinks")
 
     async def create_org_setup_link(
         self, org_id: str, body: BaseModel | Mapping[str, Any]
     ) -> Any:
-        return await self.request("POST", f"/api/v1/orgs/{org_id}/setup-links", json=body)
+        return await self.request(
+            "POST", f"/api/v1/orgs/{_quote_path(org_id)}/setup-links", json=body
+        )
 
     async def revoke_org_setup_link(self, org_id: str, link_id: str) -> None:
-        await self.request("DELETE", f"/api/v1/orgs/{org_id}/setup-links/{link_id}")
+        await self.request(
+            "DELETE", f"/api/v1/orgs/{_quote_path(org_id)}/setup-links/{_quote_path(link_id)}"
+        )
 
     async def list_org_audit_logs(
         self, org_id: str, *, params: Mapping[str, Any] | None = None
     ) -> Any:
-        return await self.request("GET", f"/api/v1/orgs/{org_id}/audit-logs", params=params)
+        return await self.request(
+            "GET", f"/api/v1/orgs/{_quote_path(org_id)}/audit-logs", params=params
+        )
 
     # --- Applications, SAML Apps & Client Scopes ---
 
@@ -1097,17 +1250,21 @@ class AsyncKlockClient:
         return await self.request("POST", "/api/v1/admin/clients", json=body)
 
     async def update_client(self, client_id: str, body: BaseModel | Mapping[str, Any]) -> Any:
-        return await self.request("PUT", f"/api/v1/admin/clients/{client_id}", json=body)
+        return await self.request(
+            "PUT", f"/api/v1/admin/clients/{_quote_path(client_id)}", json=body
+        )
 
     async def delete_client(self, client_id: str) -> None:
-        await self.request("DELETE", f"/api/v1/admin/clients/{client_id}")
+        await self.request("DELETE", f"/api/v1/admin/clients/{_quote_path(client_id)}")
 
     async def rotate_client_secret(self, client_id: str) -> Any:
-        return await self.request("POST", f"/api/v1/admin/clients/{client_id}/rotate")
+        return await self.request(
+            "POST", f"/api/v1/admin/clients/{_quote_path(client_id)}/rotate"
+        )
 
     async def preview_token(self, client_id: str, body: BaseModel | Mapping[str, Any]) -> Any:
         return await self.request(
-            "POST", f"/api/v1/admin/clients/{client_id}/preview-token", json=body
+            "POST", f"/api/v1/admin/clients/{_quote_path(client_id)}/preview-token", json=body
         )
 
     async def list_saml_apps(self) -> Any:
@@ -1117,14 +1274,18 @@ class AsyncKlockClient:
         return await self.request("POST", "/api/v1/admin/saml-apps", json=body)
 
     async def update_saml_app(self, app_id: str, body: BaseModel | Mapping[str, Any]) -> Any:
-        return await self.request("PUT", f"/api/v1/admin/saml-apps/{app_id}", json=body)
+        return await self.request(
+            "PUT", f"/api/v1/admin/saml-apps/{_quote_path(app_id)}", json=body
+        )
 
     async def delete_saml_app(self, app_id: str) -> None:
-        await self.request("DELETE", f"/api/v1/admin/saml-apps/{app_id}")
+        await self.request("DELETE", f"/api/v1/admin/saml-apps/{_quote_path(app_id)}")
 
     async def preview_assertion(self, app_id: str, body: BaseModel | Mapping[str, Any]) -> Any:
         return await self.request(
-            "POST", f"/api/v1/admin/saml-apps/{app_id}/preview-assertion", json=body
+            "POST",
+            f"/api/v1/admin/saml-apps/{_quote_path(app_id)}/preview-assertion",
+            json=body,
         )
 
     async def list_client_scopes(self) -> Any:
@@ -1134,7 +1295,7 @@ class AsyncKlockClient:
         return await self.request("POST", "/api/v1/admin/client-scopes", json=body)
 
     async def delete_client_scope(self, scope_id: str) -> None:
-        await self.request("DELETE", f"/api/v1/admin/client-scopes/{scope_id}")
+        await self.request("DELETE", f"/api/v1/admin/client-scopes/{_quote_path(scope_id)}")
 
     # --- API Keys & Webhooks ---
 
@@ -1145,7 +1306,7 @@ class AsyncKlockClient:
         return await self.request("POST", "/api/v1/admin/api-keys", json=body)
 
     async def revoke_api_key(self, key_id: str) -> None:
-        await self.request("DELETE", f"/api/v1/admin/api-keys/{key_id}")
+        await self.request("DELETE", f"/api/v1/admin/api-keys/{_quote_path(key_id)}")
 
     async def list_webhooks(self) -> Any:
         return await self.request("GET", "/api/v1/admin/webhooks")
@@ -1154,16 +1315,22 @@ class AsyncKlockClient:
         return await self.request("POST", "/api/v1/admin/webhooks", json=body)
 
     async def update_webhook(self, webhook_id: str, body: BaseModel | Mapping[str, Any]) -> Any:
-        return await self.request("PUT", f"/api/v1/admin/webhooks/{webhook_id}", json=body)
+        return await self.request(
+            "PUT", f"/api/v1/admin/webhooks/{_quote_path(webhook_id)}", json=body
+        )
 
     async def delete_webhook(self, webhook_id: str) -> None:
-        await self.request("DELETE", f"/api/v1/admin/webhooks/{webhook_id}")
+        await self.request("DELETE", f"/api/v1/admin/webhooks/{_quote_path(webhook_id)}")
 
     async def rotate_webhook_secret(self, webhook_id: str) -> Any:
-        return await self.request("POST", f"/api/v1/admin/webhooks/{webhook_id}/rotate")
+        return await self.request(
+            "POST", f"/api/v1/admin/webhooks/{_quote_path(webhook_id)}/rotate"
+        )
 
     async def test_webhook(self, webhook_id: str) -> Any:
-        return await self.request("POST", f"/api/v1/admin/webhooks/{webhook_id}/test")
+        return await self.request(
+            "POST", f"/api/v1/admin/webhooks/{_quote_path(webhook_id)}/test"
+        )
 
     # --- Brokers, SSO & Monitoring ---
 
@@ -1171,13 +1338,17 @@ class AsyncKlockClient:
         return await self.request("GET", "/api/v1/admin/brokers")
 
     async def save_broker(self, broker_slug: str, body: BaseModel | Mapping[str, Any]) -> Any:
-        return await self.request("PUT", f"/api/v1/admin/brokers/{broker_slug}", json=body)
+        return await self.request(
+            "PUT", f"/api/v1/admin/brokers/{_quote_path(broker_slug)}", json=body
+        )
 
     async def delete_broker(self, broker_slug: str) -> None:
-        await self.request("DELETE", f"/api/v1/admin/brokers/{broker_slug}")
+        await self.request("DELETE", f"/api/v1/admin/brokers/{_quote_path(broker_slug)}")
 
     async def test_broker(self, broker_slug: str) -> Any:
-        return await self.request("POST", f"/api/v1/admin/brokers/{broker_slug}/test")
+        return await self.request(
+            "POST", f"/api/v1/admin/brokers/{_quote_path(broker_slug)}/test"
+        )
 
     async def test_sso_routing(self, email: str) -> Any:
         return await self.request("POST", "/api/v1/admin/sso/test-routing", json={"email": email})
@@ -1194,10 +1365,14 @@ class AsyncKlockClient:
         return await self.request("GET", "/api/v1/admin/security-alerts", params=params)
 
     async def acknowledge_security_alert(self, alert_id: str) -> Any:
-        return await self.request("POST", f"/api/v1/admin/security-alerts/{alert_id}/acknowledge")
+        return await self.request(
+            "POST", f"/api/v1/admin/security-alerts/{_quote_path(alert_id)}/acknowledge"
+        )
 
     async def resolve_security_alert(self, alert_id: str) -> Any:
-        return await self.request("POST", f"/api/v1/admin/security-alerts/{alert_id}/resolve")
+        return await self.request(
+            "POST", f"/api/v1/admin/security-alerts/{_quote_path(alert_id)}/resolve"
+        )
 
     # --- Invites & User Lifecycle ---
 
@@ -1208,25 +1383,25 @@ class AsyncKlockClient:
         return await self.request("POST", "/api/v1/admin/invites", json=body)
 
     async def revoke_invite(self, invite_id: str) -> None:
-        await self.request("DELETE", f"/api/v1/admin/invites/{invite_id}")
+        await self.request("DELETE", f"/api/v1/admin/invites/{_quote_path(invite_id)}")
 
     async def import_users(self, body: BaseModel | Mapping[str, Any]) -> Any:
         return await self.request("POST", "/api/v1/admin/users/import", json=body)
 
     async def get_user_details(self, user_id: str) -> Any:
-        return await self.request("GET", f"/api/v1/admin/users/{user_id}/details")
+        return await self.request("GET", f"/api/v1/admin/users/{_quote_path(user_id)}/details")
 
     async def reset_user_mfa(self, user_id: str) -> None:
-        await self.request("POST", f"/api/v1/admin/users/{user_id}/mfa/reset")
+        await self.request("POST", f"/api/v1/admin/users/{_quote_path(user_id)}/mfa/reset")
 
     async def unlock_user(self, user_id: str) -> None:
-        await self.request("POST", f"/api/v1/admin/users/{user_id}/unlock")
+        await self.request("POST", f"/api/v1/admin/users/{_quote_path(user_id)}/unlock")
 
     async def list_user_sessions(self, user_id: str) -> Any:
-        return await self.request("GET", f"/api/v1/admin/users/{user_id}/sessions")
+        return await self.request("GET", f"/api/v1/admin/users/{_quote_path(user_id)}/sessions")
 
     async def revoke_session(self, session_id: str) -> None:
-        await self.request("DELETE", f"/api/v1/admin/sessions/{session_id}")
+        await self.request("DELETE", f"/api/v1/admin/sessions/{_quote_path(session_id)}")
 
     # --- OAuth 2.1 Server Helpers ---
 
