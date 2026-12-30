@@ -72,8 +72,8 @@ class SystemConfig(KlockModel):
 class JWK(KlockModel):
     kty: str
     kid: str
-    use: str
-    alg: str
+    use: str | None = None
+    alg: str | None = None
     key_ops: list[str] | None = Field(default=None, alias="key_ops")
     crv: str | None = None
     x: str | None = None

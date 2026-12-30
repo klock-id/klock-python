@@ -5,12 +5,15 @@ from __future__ import annotations
 import asyncio
 import base64
 import binascii
+import ipaddress
+import json
 import re
 import threading
 import time
 import warnings
 from dataclasses import dataclass
 from typing import Any
+from urllib.parse import urlsplit
 from uuid import UUID
 
 import httpx
@@ -20,9 +23,42 @@ from cryptography.hazmat.primitives.asymmetric.rsa import RSAPublicKey, RSAPubli
 
 from .models import JWKS
 
+MAX_JWKS_BYTES = 1 * 1024 * 1024
+DEFAULT_REFRESH_COOLDOWN = 10.0
+
 
 class TokenValidationError(ValueError):
     """A token or its signing key is invalid for Klock session use."""
+
+
+def _is_loopback_host(hostname: str) -> bool:
+    if hostname == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(hostname).is_loopback
+    except ValueError:
+        return False
+
+
+def _validate_jwks_url(url: str) -> str:
+    if not isinstance(url, str) or not url:
+        raise TokenValidationError("JWKS URL must be a non-empty string")
+    if "#" in url:
+        raise TokenValidationError("JWKS URL must not contain a fragment")
+    parsed = urlsplit(url)
+    scheme = parsed.scheme.lower()
+    hostname = (parsed.hostname or "").lower()
+    if not hostname:
+        raise TokenValidationError("JWKS URL must include a host")
+    if parsed.username is not None or parsed.password is not None or "@" in parsed.netloc:
+        raise TokenValidationError("JWKS URL must not contain userinfo")
+    if parsed.fragment:
+        raise TokenValidationError("JWKS URL must not contain a fragment")
+    if scheme == "https":
+        return url
+    if scheme == "http" and _is_loopback_host(hostname):
+        return url
+    raise TokenValidationError("JWKS URL must use https (or http for loopback)")
 
 
 @dataclass(frozen=True)
@@ -91,8 +127,30 @@ def _max_age(value: str | None, fallback: float) -> float:
     if value:
         match = re.search(r"(?:^|,)\s*max-age\s*=\s*\"?(\d+)\"?", value, re.IGNORECASE)
         if match:
-            return float(match.group(1))
+            return min(float(match.group(1)), fallback)
     return fallback
+
+
+def _check_content_length(response: httpx.Response) -> None:
+    content_length = response.headers.get("Content-Length")
+    if content_length is None:
+        return
+    try:
+        length = int(content_length)
+    except ValueError:
+        return
+    if length > MAX_JWKS_BYTES:
+        raise TokenValidationError("JWKS response exceeds maximum size")
+
+
+def _parse_jwks_bytes(raw: bytes) -> dict[str, _Key]:
+    try:
+        data = json.loads(raw)
+        return _parse_keys(data)
+    except (ValueError, TypeError) as exc:
+        if isinstance(exc, TokenValidationError):
+            raise
+        raise TokenValidationError("invalid JWKS document") from exc
 
 
 class JWKSProvider:
@@ -108,10 +166,10 @@ class JWKSProvider:
         timeout: float = 5.0,
         client: httpx.Client | None = None,
     ) -> None:
-        self.url = url
+        self.url = _validate_jwks_url(url)
         self.tenant, self.access_token = tenant, access_token
         self.ttl = ttl
-        self._client = client or httpx.Client(timeout=timeout)
+        self._client = client or httpx.Client(timeout=timeout, follow_redirects=False)
         self._owns_client = client is None
         self._lock = threading.Condition()
         self._keys: dict[str, _Key] = {}
@@ -119,6 +177,9 @@ class JWKSProvider:
         self._expires = 0.0
         self._loading = False
         self._next_refresh = 0.0
+        self._refresh_cooldown = DEFAULT_REFRESH_COOLDOWN
+        self._refresh_gen = 0
+        self._last_error: Exception | None = None
         self._warned_sdk = False
 
     def close(self) -> None:
@@ -139,28 +200,44 @@ class JWKSProvider:
             fresh = now < self._expires
             if fresh and kid in self._keys:
                 return self._keys[kid]
-            if fresh and not self._loading:
-                if now < self._next_refresh:
-                    raise TokenValidationError(f"unknown signing key: {kid}")
-                self._next_refresh = now + 10
-        self.refresh(force=True)
+            if not self._loading and now < self._next_refresh:
+                raise TokenValidationError(f"unknown signing key: {kid}")
+        self._refresh(force=True, unknown_kid=fresh)
         with self._lock:
-            key = self._keys.get(kid)
-        if key is None:
-            raise TokenValidationError(f"unknown signing key: {kid}")
-        return key
+            now = time.monotonic()
+            key = self._keys.get(kid) if now < self._expires else None
+            if key is None:
+                self._next_refresh = max(self._next_refresh, now + self._refresh_cooldown)
+                raise TokenValidationError(f"unknown signing key: {kid}")
+            return key
 
     def refresh(self, *, force: bool = False) -> None:
+        self._refresh(force=force, unknown_kid=False)
+
+    def _refresh(self, *, force: bool = False, unknown_kid: bool = False) -> None:
+        _validate_jwks_url(self.url)
         with self._lock:
-            if not force and time.monotonic() < self._expires:
+            now = time.monotonic()
+            if not force and now < self._expires:
                 return
             if self._loading:
+                gen = self._refresh_gen
                 while self._loading:
                     self._lock.wait()
-                if time.monotonic() < self._expires:
+                if self._refresh_gen != gen:
+                    if self._last_error is not None:
+                        raise self._last_error
                     return
+                now = time.monotonic()
+                if not force and now < self._expires:
+                    return
+            if (unknown_kid or not force) and now < self._next_refresh:
+                raise TokenValidationError("JWKS refresh throttled")
+            if unknown_kid:
+                self._next_refresh = now + self._refresh_cooldown
             self._loading = True
             etag = self._etag
+        err: Exception | None = None
         try:
             headers = {"Cache-Control": "no-cache", "X-Klock-SDK": "klock-python/0.2.0"}
             if self.tenant:
@@ -169,31 +246,47 @@ class JWKSProvider:
                 headers["Authorization"] = f"Bearer {self.access_token}"
             if etag:
                 headers["If-None-Match"] = etag
-            response = self._client.get(self.url, headers=headers)
-            advisory = response.headers.get("X-Klock-SDK-Warning")
-            if advisory and not self._warned_sdk:
-                self._warned_sdk = True
-                warnings.warn(f"klock-python: {advisory}", UserWarning, stacklevel=2)
-            now = time.monotonic()
-            if response.status_code == 304:
-                with self._lock:
-                    if self._etag is None or not self._keys:
-                        raise TokenValidationError("received 304 without a cached JWKS")
-                    self._expires = now + _max_age(response.headers.get("Cache-Control"), self.ttl)
-            else:
-                response.raise_for_status()
-                try:
-                    keys = _parse_keys(response.json())
-                except (ValueError, TypeError) as exc:
-                    if isinstance(exc, TokenValidationError):
-                        raise
-                    raise TokenValidationError("invalid JWKS document") from exc
-                with self._lock:
-                    self._keys = keys
-                    self._etag = response.headers.get("ETag")
-                    self._expires = now + _max_age(response.headers.get("Cache-Control"), self.ttl)
+            with self._client.stream(
+                "GET", self.url, headers=headers, follow_redirects=False
+            ) as response:
+                advisory = response.headers.get("X-Klock-SDK-Warning")
+                if advisory and not self._warned_sdk:
+                    self._warned_sdk = True
+                    warnings.warn(f"klock-python: {advisory}", UserWarning, stacklevel=2)
+                now = time.monotonic()
+                if response.status_code == 304:
+                    with self._lock:
+                        if self._etag is None or not self._keys:
+                            raise TokenValidationError("received 304 without a cached JWKS")
+                        self._expires = now + _max_age(
+                            response.headers.get("Cache-Control"), self.ttl
+                        )
+                else:
+                    response.raise_for_status()
+                    _check_content_length(response)
+                    chunks = bytearray()
+                    for chunk in response.iter_bytes():
+                        chunks.extend(chunk)
+                        if len(chunks) > MAX_JWKS_BYTES:
+                            raise TokenValidationError("JWKS response exceeds maximum size")
+                    keys = _parse_jwks_bytes(bytes(chunks))
+                    with self._lock:
+                        self._keys = keys
+                        self._etag = response.headers.get("ETag")
+                        self._expires = now + _max_age(
+                            response.headers.get("Cache-Control"), self.ttl
+                        )
+        except Exception as exc:
+            err = exc
+            raise
         finally:
             with self._lock:
+                self._last_error = err
+                if err is not None:
+                    self._next_refresh = max(
+                        self._next_refresh, time.monotonic() + self._refresh_cooldown
+                    )
+                self._refresh_gen += 1
                 self._loading = False
                 self._lock.notify_all()
 
@@ -296,8 +389,9 @@ class AsyncJWKSProvider:
         timeout: float = 5.0,
         client: httpx.AsyncClient | None = None,
     ) -> None:
-        self.url, self.tenant, self.access_token, self.ttl = url, tenant, access_token, ttl
-        self._client = client or httpx.AsyncClient(timeout=timeout)
+        self.url = _validate_jwks_url(url)
+        self.tenant, self.access_token, self.ttl = tenant, access_token, ttl
+        self._client = client or httpx.AsyncClient(timeout=timeout, follow_redirects=False)
         self._owns_client = client is None
         self._lock = asyncio.Lock()
         self._keys: dict[str, _Key] = {}
@@ -305,6 +399,7 @@ class AsyncJWKSProvider:
         self._expires = 0.0
         self._loading: asyncio.Task[None] | None = None
         self._next_refresh = 0.0
+        self._refresh_cooldown = DEFAULT_REFRESH_COOLDOWN
         self._warned_sdk = False
 
     async def close(self) -> None:
@@ -321,23 +416,34 @@ class AsyncJWKSProvider:
         if not kid:
             raise TokenValidationError("JWT header must contain kid")
         now = time.monotonic()
-        if now < self._expires and kid in self._keys:
+        fresh = now < self._expires
+        if fresh and kid in self._keys:
             return self._keys[kid]
-        if now < self._expires and self._loading is None:
-            if now < self._next_refresh:
-                raise TokenValidationError(f"unknown signing key: {kid}")
-            self._next_refresh = now + 10
-        await self.refresh(force=True)
-        if kid not in self._keys:
+        if self._loading is None and now < self._next_refresh:
             raise TokenValidationError(f"unknown signing key: {kid}")
-        return self._keys[kid]
+        await self._refresh(force=True, unknown_kid=fresh)
+        now = time.monotonic()
+        key = self._keys.get(kid) if now < self._expires else None
+        if key is None:
+            self._next_refresh = max(self._next_refresh, now + self._refresh_cooldown)
+            raise TokenValidationError(f"unknown signing key: {kid}")
+        return key
 
     async def refresh(self, *, force: bool = False) -> None:
+        await self._refresh(force=force, unknown_kid=False)
+
+    async def _refresh(self, *, force: bool = False, unknown_kid: bool = False) -> None:
+        _validate_jwks_url(self.url)
         async with self._lock:
-            if not force and time.monotonic() < self._expires:
+            now = time.monotonic()
+            if not force and now < self._expires:
                 return
             task = self._loading
             if task is None:
+                if (unknown_kid or not force) and now < self._next_refresh:
+                    raise TokenValidationError("JWKS refresh throttled")
+                if unknown_kid:
+                    self._next_refresh = now + self._refresh_cooldown
                 task = asyncio.create_task(self._fetch())
                 self._loading = task
         try:
@@ -348,6 +454,7 @@ class AsyncJWKSProvider:
                     self._loading = None
 
     async def _fetch(self) -> None:
+        _validate_jwks_url(self.url)
         headers = {"Cache-Control": "no-cache", "X-Klock-SDK": "klock-python/0.2.0"}
         if self.tenant:
             headers["X-Klock-Tenant"] = self.tenant
@@ -355,27 +462,36 @@ class AsyncJWKSProvider:
             headers["Authorization"] = f"Bearer {self.access_token}"
         if self._etag:
             headers["If-None-Match"] = self._etag
-        response = await self._client.get(self.url, headers=headers)
-        advisory = response.headers.get("X-Klock-SDK-Warning")
-        if advisory and not self._warned_sdk:
-            self._warned_sdk = True
-            warnings.warn(f"klock-python: {advisory}", UserWarning, stacklevel=2)
-        now = time.monotonic()
-        if response.status_code == 304:
-            if self._etag is None or not self._keys:
-                raise TokenValidationError("received 304 without a cached JWKS")
-            self._expires = now + _max_age(response.headers.get("Cache-Control"), self.ttl)
-            return
-        response.raise_for_status()
         try:
-            keys = _parse_keys(response.json())
-        except (ValueError, TypeError) as exc:
-            if isinstance(exc, TokenValidationError):
-                raise
-            raise TokenValidationError("invalid JWKS document") from exc
-        self._keys = keys
-        self._etag = response.headers.get("ETag")
-        self._expires = now + _max_age(response.headers.get("Cache-Control"), self.ttl)
+            async with self._client.stream(
+                "GET", self.url, headers=headers, follow_redirects=False
+            ) as response:
+                advisory = response.headers.get("X-Klock-SDK-Warning")
+                if advisory and not self._warned_sdk:
+                    self._warned_sdk = True
+                    warnings.warn(f"klock-python: {advisory}", UserWarning, stacklevel=2)
+                now = time.monotonic()
+                if response.status_code == 304:
+                    if self._etag is None or not self._keys:
+                        raise TokenValidationError("received 304 without a cached JWKS")
+                    self._expires = now + _max_age(
+                        response.headers.get("Cache-Control"), self.ttl
+                    )
+                    return
+                response.raise_for_status()
+                _check_content_length(response)
+                chunks = bytearray()
+                async for chunk in response.aiter_bytes():
+                    chunks.extend(chunk)
+                    if len(chunks) > MAX_JWKS_BYTES:
+                        raise TokenValidationError("JWKS response exceeds maximum size")
+                keys = _parse_jwks_bytes(bytes(chunks))
+                self._keys = keys
+                self._etag = response.headers.get("ETag")
+                self._expires = now + _max_age(response.headers.get("Cache-Control"), self.ttl)
+        except Exception:
+            self._next_refresh = max(self._next_refresh, time.monotonic() + self._refresh_cooldown)
+            raise
 
     async def decode(
         self, token: str, *, issuer: str, audience: str, leeway: float = 0
